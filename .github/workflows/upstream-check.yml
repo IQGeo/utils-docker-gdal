@@ -1,0 +1,26 @@
+name: Upstream check
+
+# GDAL and PROJ are compiled from source in this image, so `apt-get upgrade` downstream can't
+# update them. This opens an issue when upstream releases something worth bumping to.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Compare Dockerfile with upstream releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: .github/scripts/upstream-check.sh

@@ -1,0 +1,248 @@
+name: Build and Deploy
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild and overwrite the version tag even if it is already published"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Never cancel a running publish part-way; queue the next run instead.
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/iqgeo/utils-docker-gdal/gdal-ubuntu-24.04
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.exists.outputs.build }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      # The Dockerfile is the single source of truth for the version, and so for the image tag.
+      - name: Read GDAL version from Dockerfile
+        id: version
+        run: |
+          gdal=$(sed -n 's/^ARG GDAL_VERSION=v//p' Dockerfile)
+          proj=$(sed -n 's/^ARG PROJ_VERSION=//p' Dockerfile)
+          if ! [[ "$gdal" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=Dockerfile::ARG GDAL_VERSION must be a release tag like v3.13.3 (got '${gdal}')"
+            exit 1
+          fi
+          if ! [[ "$proj" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=Dockerfile::ARG PROJ_VERSION must be a release like 9.8.1 (got '${proj}')"
+            exit 1
+          fi
+          echo "GDAL ${gdal}, PROJ ${proj}"
+          echo "version=${gdal}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GitHub Packages
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Published version tags are only overwritten on purpose (workflow_dispatch with force), so
+      # a push to main that doesn't bump GDAL_VERSION is a no-op. Only "not found" counts as
+      # absent: any other registry error fails rather than risking an unintended overwrite.
+      - name: Check whether the version is already published
+        id: exists
+        env:
+          FORCE: ${{ inputs.force }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ref="${IMAGE}:${VERSION}"
+          if [[ "$FORCE" == "true" ]]; then
+            echo "::notice::force=true: building ${ref} and overwriting it if it exists"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif out=$(docker buildx imagetools inspect "$ref" 2>&1); then
+            echo "::notice::${ref} is already published; skipping. Dispatch with force=true to rebuild it."
+            {
+              echo "### ${ref} is already published"
+              echo
+              echo "Nothing was built. Bump \`ARG GDAL_VERSION\` in the Dockerfile to publish a new version,"
+              echo "or run this workflow manually with \`force\` to rebuild and overwrite this tag."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          elif grep -qi "not found" <<<"$out"; then
+            echo "${ref} is not published yet"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out"
+            echo "::error::Could not check whether ${ref} exists. Re-run, or dispatch with force=true to build anyway."
+            exit 1
+          fi
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    # Native runners for both architectures: compiling GDAL under QEMU is several times slower.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Packages
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: type=raw,value=${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.title=gdal-ubuntu-24.04
+            org.opencontainers.image.description=GDAL ${{ env.VERSION }} on Ubuntu 24.04 (Python 3.12), built from OSGeo/gdal docker/ubuntu-small
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.vendor=IQGeo
+
+      # Build into the local image store first so the exact image can be tested before pushing.
+      - name: Build Docker Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: gdal-smoke-test:${{ matrix.arch }}
+          load: true
+
+      - name: Smoke test
+        run: .github/scripts/smoke-test.sh "gdal-smoke-test:${{ matrix.arch }}"
+
+      # Same inputs as the build above, so every step comes from the builder cache. Pushed by
+      # digest only; the merge job publishes the version tag once both architectures succeed.
+      - name: Push Docker Image by digest
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # Attestation manifests show up as unknown/unknown platforms in the index and confuse
+          # tools like `docker manifest`; downstream builds don't use them.
+          provenance: false
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Packages
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          refs=()
+          for digest in *; do
+            refs+=("${IMAGE}@sha256:${digest}")
+          done
+          if [[ ${#refs[@]} -ne 2 ]]; then
+            echo "::error::Expected 2 digests (amd64, arm64), got ${#refs[@]}"
+            exit 1
+          fi
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.description=GDAL ${VERSION} on Ubuntu 24.04 (Python 3.12), built from OSGeo/gdal docker/ubuntu-small" \
+            --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            --tag "${IMAGE}:${VERSION}" \
+            "${refs[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+
+      # Downstream CI pulls this image without credentials, so warn loudly if it isn't public.
+      # It's a warning rather than a failure because visibility is a one-time manual setting.
+      - name: Check anonymous pull
+        run: |
+          repo="${IMAGE#ghcr.io/}"
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -r .token) || token=""
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${token}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json" \
+            "https://ghcr.io/v2/${repo}/manifests/${VERSION}")
+          if [[ "$code" == "200" ]]; then
+            echo "${IMAGE}:${VERSION} can be pulled anonymously"
+          else
+            echo "::warning::${IMAGE}:${VERSION} cannot be pulled anonymously (HTTP ${code}). Set the package visibility to Public: https://github.com/orgs/IQGeo/packages/container/utils-docker-gdal%2Fgdal-ubuntu-24.04/settings"
+          fi
+
+      - name: Summary
+        run: |
+          {
+            echo "### Published ${IMAGE}:${VERSION}"
+            echo
+            echo '```'
+            docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
